@@ -1,27 +1,3 @@
-/*
-  ACTIVE AIRBRAKE FLIGHT COMPUTER
-  Teensy 4.0 + BMP581 (baro) + ICM-20948 (accel) + servo + SPI microSD
-
-  HOW IT WORKS (big picture)
-  1. On the pad: measure ground pressure and what "1 g" reads on the accelerometer.
-  2. Every loop (100 Hz): a Kalman filter blends the accelerometer (fast, drifts)
-     with the barometer (slow, noisy) to get a clean height and velocity.
-  3. In coast: predict apogee from height + velocity + a drag estimate.
-     Find the smallest brake deployment (0 to 1) that makes predicted apogee = target.
-  4. Move the servo there (speed limited), and repeat 100 times a second.
-  5. Log everything to the SD card.
-
-  LIBRARIES (Arduino Library Manager):
-    - "SparkFun BMP581 Arduino Library"
-    - "SparkFun 9DoF IMU Breakout - ICM 20948 - Arduino Library"
-    - Servo and SD come with Teensyduino.
-
-  WIRING:
-    I2C : SDA = pin 18, SCL = pin 19  (both sensors)
-    SD  : MOSI 11, MISO 12, SCK 13, CS = pin 10
-    Servo signal = pin 2
-*/
-
 #include <Wire.h>
 #include <SPI.h>
 #include <SD.h>
@@ -29,52 +5,40 @@
 #include "SparkFun_BMP581_Arduino_Library.h"
 #include "ICM_20948.h"
 
-// =====================================================================
-//  SETTINGS YOU WILL TUNE
-// =====================================================================
-
-// ---- Goal ----
 const float TARGET_APOGEE_FT = 800.0f;
 
-// ---- Pins ----
+//Pinouts
 const int SERVO_PIN = 2;   
 const int SD_CS_PIN = 10;
-const int BUTTON_PIN = 4;                 // *** CHANGE to the pin zero button is wired to ***
-const bool BUTTON_ACTIVE_LOW = true;      // true = button connects pin to GND when pressed
+const int BUTTON_PIN = 4;
+const bool BUTTON_ACTIVE_LOW = true;
 
-// ---- Servo ----
-const int   SERVO_RETRACTED_DEG = 0;     // angle where brakes are fully closed
-const int   SERVO_DEPLOYED_DEG  = 70;    // angle where brakes are fully open (last year's code capped at 70)
-const float SERVO_SPEED_DEG_PER_S = 300; // max servo speed (limits jitter)
+//Servo stuff
+const int   SERVO_RETRACTED_DEG = 0;
+const int   SERVO_DEPLOYED_DEG  = 70;
+const float SERVO_SPEED_DEG_PER_S = 300;
 
-// ---- Accelerometer mounting ----
-// Which ICM-20948 axis points along the rocket: 'X', 'Y' or 'Z'.
-// Test: stand the board nose-up the way it will fly and watch Serial output.
-// The axis that reads about +1 g is the right one. If it reads -1 g, set ACCEL_SIGN = -1.
-// (If the PCB lies along the rocket, this is usually X or Y, not Z.)
-const char  ACCEL_AXIS = 'Z';
+const char  ACCEL_AXIS = 'Z'; //check before launch
 const float ACCEL_SIGN = 1.0f;
 
-// ---- Drag model (MOST IMPORTANT TO TUNE) ----
+// drag calculations
 // k = 0.5 * airDensity * Cd * Area / mass     (units: 1/meter)
 // Drag deceleration = k * velocity^2.
-// K_BASE_DEFAULT : rocket with brakes CLOSED (get it from OpenRocket,
-//                  the code then learns the real value in flight).
-// BRAKE_DELTA_K  : EXTRA k added when brakes are FULLY open.
-//                  Estimate: 0.5 * 1.2 * (Cd_brake * brake_area_m2) / mass_kg
-//                  Better: fly once, check "k_est" in the log with brakes closed vs open.
-// Values below come from last year's tables (mass 0.489 kg, rho 1.22):
-//   closed: Cd*A = 0.3*0.003 = 0.0009  -> k = 0.5*1.22*0.0009/0.489 = 0.0011
-//   open  : Cd*A = 1.1*0.011 = 0.0121  -> k = 0.0151, so delta = 0.0140
-// Those tables were marked "tune later", so treat these as placeholders.
+// K_BASE_DEFAULT: rocket with brakes closed-get from OpenRocket,
+// BRAKE_DELTA_K: + EXTRA k when brakes are FULLY open.
+// Estimate: 0.5 * 1.2 * (Cd_brake * brake_area_m2) / mass_kg
+// Better: fly once, check "k_est" in the log with brakes closed vs open.
+// closed: Cd*A = 0.3*0.003 = 0.0009  -> k = 0.5*1.22*0.0009/0.489 = 0.0011
+// open  : Cd*A = 1.1*0.011 = 0.0121  -> k = 0.0151, so delta = 0.0140
+// tables are placeholders.
 const float K_BASE_DEFAULT = 0.0011f;
 const float BRAKE_DELTA_K  = 0.0140f;
 
-// ---- Kalman filter noise (tune from logged data) ----
+//Kalman filter noise. TUNE AFTER COLLECTING DATA
 const float BARO_VAR  = 0.25f;  // barometer noise variance (m^2).  0.5 m std dev
 const float ACCEL_VAR = 0.50f;  // accelerometer noise variance ((m/s^2)^2)
 
-// ---- Flight detection ----
+// Flight States stuff
 const float LAUNCH_G          = 3.0f;   // above this for LAUNCH_COUNT loops = launch
 const int   LAUNCH_COUNT      = 5;
 const float BURNOUT_G         = 0.0f;   // below this (drag pushes backwards) = burnout
@@ -83,26 +47,24 @@ const unsigned long BRAKE_DELAY_MS = 500;  // wait after burnout before brakes m
 const float MIN_BRAKE_SPEED   = 25.0f;  // m/s, don't use brakes below this speed
 const int   APOGEE_COUNT      = 5;      // loops with negative velocity = apogee
 
-// =====================================================================
-//  CONSTANTS AND GLOBALS (usually no need to change)
-// =====================================================================
+//constants and other stuf
 const float G          = 9.80665f;          // m/s^2
 const float FT_TO_M    = 0.3048f;
 const float TARGET_M   = TARGET_APOGEE_FT * FT_TO_M;
-const unsigned long LOOP_US = 10000;        // 100 Hz main loop
-const int   BARO_EVERY_N_LOOPS = 2;         // baro runs at 50 Hz
+const unsigned long LOOP_US = 10000;        // main loop at 100 Hz
+const int   BARO_EVERY_N_LOOPS = 2;         // baro at 50 Hz
 
 enum FlightState { PAD, BOOST, COAST, DESCENT, LANDED };
 FlightState state = PAD;
 const char* stateNames[] = {"PAD", "BOOST", "COAST", "DESCENT", "LANDED"};
 
-//library initializations
+//librarys
 BMP581 baro;
 ICM_20948_I2C imu;
 Servo brakeServo;
 File logFile;
 
-// Sensor values
+// Sensor stuff
 float groundPressure = 101325.0f;  // Pa
 float padG = 1.0f;                 // what the accel reads (in g) when sitting on pad
 float accelG = 1.0f;               // latest accel reading along rocket axis (g)
@@ -129,10 +91,6 @@ unsigned long nextLoopUs = 0;
 int loopCount = 0;
 float maxAlt = 0.0f;
 
-// =====================================================================
-//  HELPER FUNCTIONS
-// =====================================================================
-
 // Stop everything and keep brakes closed if hardware is broken.
 void fatalError(const char* msg) {
   Serial.println(msg);
@@ -149,7 +107,7 @@ float pressureToAltitude(float pressurePa) {
 void readAccelG() {
   if (imu.dataReady()) {
     imu.getAGMT();
-    float mg;                                     // the library reports milli-g
+    float mg;
     if (ACCEL_AXIS == 'X')      mg = imu.accX();
     else if (ACCEL_AXIS == 'Y') mg = imu.accY();
     else                        mg = imu.accZ();
