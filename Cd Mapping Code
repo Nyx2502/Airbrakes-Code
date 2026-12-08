@@ -1,0 +1,485 @@
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Servo.h>
+#include "SparkFun_BMP581_Arduino_Library.h"
+#include "ICM_20948.h"
+
+
+//Rocket (needed to turn k into Cd)
+const float ROCKET_MASS_KG = 0.489f;  // mass AFTER motor burnout (no propellant) need to weigh with
+const float REF_DIAMETER_M = 0.066f;  // outer diameter of the body tube (meters)
+const float REF_AREA_M2 = 3.14159265f * REF_DIAMETER_M * REF_DIAMETER_M / 4.0f;
+
+// ---- Pins ----
+const int SERVO_PIN = 2;
+const int SD_CS_PIN = 10;
+const int BUTTON_PIN = 4;  // *** CHANGE to zero button pin ***
+const bool BUTTON_ACTIVE_LOW = true;
+
+// ---- Servo ----
+const int SERVO_RETRACTED_DEG = 0;
+const int SERVO_DEPLOYED_DEG = 70;
+
+// ---- Accelerometer mounting (same as airbrakes.ino) ----
+const char ACCEL_AXIS = 'Z';
+const float ACCEL_SIGN = 1.0f;
+
+// Testing sequence
+// Each phase = a servo angle and how long to hold it (ms).
+// Add or remove lines to change the test. Use other angles to map drag vs angle.
+struct Phase {
+  int angleDeg;
+  unsigned long durationMs;
+};
+const Phase PHASES[] = {
+  { SERVO_RETRACTED_DEG, 600 },
+  { SERVO_DEPLOYED_DEG, 600 },
+  { SERVO_RETRACTED_DEG, 600 },
+  { SERVO_DEPLOYED_DEG, 600 },
+  { SERVO_RETRACTED_DEG, 600 },
+};
+const int NUM_PHASES = sizeof(PHASES) / sizeof(PHASES[0]);
+
+const unsigned long BURNOUT_WAIT_MS = 250;  // wait after burnout
+const unsigned long SETTLE_MS = 250;        // ignore data this long after each sevo moves
+const float MIN_FIT_SPEED = 15.0f;          // m/s remember to ignore slower samples-drag is too small to be noticible, bitches
+
+// ---- Kalman noise ----
+const float BARO_VAR = 0.25f;
+const float ACCEL_VAR = 0.50f;
+
+// ---- Flight detection ----
+const float LAUNCH_G = 3.0f;
+const int LAUNCH_COUNT = 5;
+const float BURNOUT_G = 0.0f;
+const int BURNOUT_COUNT = 5;
+const int APOGEE_COUNT = 5;
+
+//constants and shit
+const float G = 9.80665f;
+const unsigned long LOOP_US = 10000;  // 100 Hz
+const int BARO_EVERY_N_LOOPS = 2;     // baro at 50 Hz
+
+enum FlightState { PAD,
+                   BOOST,
+                   COAST,
+                   DESCENT,
+                   LANDED };
+FlightState state = PAD;
+const char* stateNames[] = { "PAD", "BOOST", "COAST", "DESCENT", "LANDED" };
+
+BMP581 baro;
+ICM_20948_I2C imu;
+Servo brakeServo;
+File logFile;
+
+float groundPressure = 101325.0f;
+float padG = 1.0f;
+float accelG = 1.0f;
+float baroAlt = 0.0f;
+float lastPressure = 101325.0f;
+float lastTempC = 15.0f;
+float airDensity = 1.2f;
+
+float kfH = 0.0f, kfV = 0.0f;
+float P00 = 1.0f, P01 = 0.0f, P10 = 0.0f, P11 = 1.0f;
+
+int servoAngle = SERVO_RETRACTED_DEG;
+
+// Test sequence tracking
+int phaseIndex = -1;
+unsigned long phaseStartMs = 0;
+bool sequenceDone = false;
+bool resultsReported = false;
+
+// Sums for the least-squares fit, one set per phase
+float sumVD[NUM_PHASES];  // sum of v^2 * D
+float sumVV[NUM_PHASES];  // sum of v^4
+float sumRho[NUM_PHASES];
+float sumV[NUM_PHASES];
+int nSamp[NUM_PHASES];
+
+int launchCounter = 0, burnoutCounter = 0, apogeeCounter = 0;
+unsigned long burnoutTimeMs = 0;
+unsigned long landedTimerMs = 0;
+unsigned long lastFlushMs = 0;
+unsigned long nextLoopUs = 0;
+int loopCount = 0;
+
+// =====================================================================
+//  HELPERS
+// =====================================================================
+void fatalError(const char* msg) {
+  Serial.println(msg);
+  brakeServo.write(SERVO_RETRACTED_DEG);
+  while (true) { delay(1000); }
+}
+
+float pressureToAltitude(float pressurePa) {
+  return 44330.77f * (1.0f - pow(pressurePa / groundPressure, 0.190263f));
+}
+
+void readAccelG() {
+  if (imu.dataReady()) {
+    imu.getAGMT();
+    float mg;
+    if (ACCEL_AXIS == 'X') mg = imu.accX();
+    else if (ACCEL_AXIS == 'Y') mg = imu.accY();
+    else mg = imu.accZ();
+    accelG = mg * ACCEL_SIGN / 1000.0f;
+  }
+}
+
+bool readBaro() {
+  bmp5_sensor_data data;
+  if (baro.getSensorData(&data) == BMP5_OK) {
+    lastPressure = data.pressure;
+    lastTempC = data.temperature;
+    baroAlt = pressureToAltitude(lastPressure);
+    // Air density from the ideal gas law
+    airDensity = lastPressure / (287.05f * (lastTempC + 273.15f));
+    return true;
+  }
+  return false;
+}
+
+// ---------------------- KALMAN FILTER (same as airbrakes.ino) ----------------------
+void kalmanPredict(float accelUp, float dt) {
+  kfH += kfV * dt + 0.5f * accelUp * dt * dt;
+  kfV += accelUp * dt;
+  float dt2 = dt * dt;
+  float n00 = P00 + dt * (P10 + P01) + dt2 * P11;
+  float n01 = P01 + dt * P11;
+  float n10 = P10 + dt * P11;
+  float n11 = P11;
+  P00 = n00 + ACCEL_VAR * dt2 * dt2 / 4.0f;
+  P01 = n01 + ACCEL_VAR * dt2 * dt / 2.0f;
+  P10 = n10 + ACCEL_VAR * dt2 * dt / 2.0f;
+  P11 = n11 + ACCEL_VAR * dt2;
+}
+
+void kalmanUpdate(float measuredHeight) {
+  float innovation = measuredHeight - kfH;
+  float S = P00 + BARO_VAR;
+  float K0 = P00 / S;
+  float K1 = P10 / S;
+  kfH += K0 * innovation;
+  kfV += K1 * innovation;
+  float p00 = P00, p01 = P01;
+  P00 = p00 - K0 * p00;
+  P01 = p01 - K0 * p01;
+  P10 = P10 - K1 * p00;
+  P11 = P11 - K1 * p01;
+}
+
+// ---------------------- ZERO / CALIBRATE ----------------------
+void calibrateOnPad() {
+  Serial.println("Zeroing... keep rocket still");
+  delay(500);
+  float pSum = 0.0f, aSum = 0.0f;
+  int n = 0;
+  while (n < 100) {
+    bmp5_sensor_data data;
+    if (baro.getSensorData(&data) == BMP5_OK) {
+      pSum += data.pressure;
+      lastTempC = data.temperature;
+      readAccelG();
+      aSum += accelG;
+      n++;
+    }
+    delay(20);
+  }
+  groundPressure = pSum / n;
+  padG = aSum / n;
+  kfH = 0.0f;
+  kfV = 0.0f;
+  P00 = 1.0f;
+  P01 = 0.0f;
+  P10 = 0.0f;
+  P11 = 1.0f;
+  Serial.print("Ground pressure (Pa): ");
+  Serial.println(groundPressure);
+  Serial.print("Pad accel (g): ");
+  Serial.println(padG);
+  nextLoopUs = micros() + LOOP_US;
+}
+
+// ---------------------- DATA COLLECTION ----------------------
+// Called every loop during the settled part of each phase.
+void accumulate(int p) {
+  if (kfV < MIN_FIT_SPEED) return;
+  // Remove accelerometer bias: on the pad it should read exactly 1 g
+  float trueG = accelG - (padG - 1.0f);
+  float D = -trueG * G;  // drag deceleration (m/s^2), positive when slowing
+  float v2 = kfV * kfV;
+  sumVD[p] += v2 * D;
+  sumVV[p] += v2 * v2;
+  sumRho[p] += airDensity;
+  sumV[p] += kfV;
+  nSamp[p]++;
+}
+
+// ---------------------- OUTPUT ----------------------
+// Print a line to Serial and the SD log
+void emit(const char* line) {
+  Serial.println(line);
+  if (logFile) {
+    logFile.println(line);
+    logFile.flush();
+  }
+}
+
+void reportResults() {
+  char buf[160];
+  emit("# ---- DRAG TEST RESULTS ----");
+
+  float closedVD = 0, closedVV = 0, closedRho = 0;
+  float openVD = 0, openVV = 0, openRho = 0;
+  int closedN = 0, openN = 0;
+
+  for (int i = 0; i < NUM_PHASES; i++) {
+    if (nSamp[i] < 5) {
+      snprintf(buf, sizeof(buf), "# phase %d (%d deg): not enough data (%d samples)",
+               i, PHASES[i].angleDeg, nSamp[i]);
+      emit(buf);
+      continue;
+    }
+    float k = sumVD[i] / sumVV[i];
+    snprintf(buf, sizeof(buf), "# phase %d (%d deg): %d samples, mean speed %.1f m/s, k = %.5f",
+             i, PHASES[i].angleDeg, nSamp[i], sumV[i] / nSamp[i], k);
+    emit(buf);
+
+    if (PHASES[i].angleDeg == SERVO_RETRACTED_DEG) {
+      closedVD += sumVD[i];
+      closedVV += sumVV[i];
+      closedRho += sumRho[i];
+      closedN += nSamp[i];
+    } else if (PHASES[i].angleDeg == SERVO_DEPLOYED_DEG) {
+      openVD += sumVD[i];
+      openVV += sumVV[i];
+      openRho += sumRho[i];
+      openN += nSamp[i];
+    }
+  }
+
+  if (closedN < 5 || openN < 5) {
+    emit("# Not enough closed AND open data to compute Cd (rocket too slow, or sequence aborted)");
+    return;
+  }
+
+  float kClosed = closedVD / closedVV;
+  float kOpen = openVD / openVV;
+  float rhoClosed = closedRho / closedN;
+  float rhoOpen = openRho / openN;
+  float rhoMean = (closedRho + openRho) / (closedN + openN);
+
+  float cdClosed = 2.0f * ROCKET_MASS_KG * kClosed / (rhoClosed * REF_AREA_M2);
+  float cdOpen = 2.0f * ROCKET_MASS_KG * kOpen / (rhoOpen * REF_AREA_M2);
+  float addedCdA = 2.0f * ROCKET_MASS_KG * (kOpen - kClosed) / rhoMean;
+
+  snprintf(buf, sizeof(buf), "# k closed = %.5f   k open = %.5f   (1/m)", kClosed, kOpen);
+  emit(buf);
+  snprintf(buf, sizeof(buf), "# Cd closed = %.3f   Cd open = %.3f   (based on body area %.5f m^2)",
+           cdClosed, cdOpen, REF_AREA_M2);
+  emit(buf);
+  snprintf(buf, sizeof(buf), "# Brakes add Cd*A = %.5f m^2", addedCdA);
+  emit(buf);
+  snprintf(buf, sizeof(buf), "# For airbrakes.ino: K_BASE_DEFAULT = %.5ff;  BRAKE_DELTA_K = %.5ff;",
+           kClosed, kOpen - kClosed);
+  emit(buf);
+}
+
+// ---------------------- SD LOGGING ----------------------
+void openLogFile() {
+  if (!SD.begin(SD_CS_PIN)) {
+    Serial.println("SD card failed (results will only print to Serial)");
+    return;
+  }
+  char name[16];
+  for (int i = 0; i < 1000; i++) {
+    snprintf(name, sizeof(name), "DRG%03d.CSV", i);
+    if (!SD.exists(name)) break;
+  }
+  logFile = SD.open(name, FILE_WRITE);
+  if (logFile) {
+    logFile.println("time_ms,state,phase,servo_deg,baro_alt_m,kf_alt_m,kf_vel_mps,accel_g,air_density");
+    Serial.print("Logging to ");
+    Serial.println(name);
+  }
+}
+
+void logData() {
+  if (!logFile) return;
+  logFile.print(millis());
+  logFile.print(',');
+  logFile.print(stateNames[state]);
+  logFile.print(',');
+  logFile.print(phaseIndex);
+  logFile.print(',');
+  logFile.print(servoAngle);
+  logFile.print(',');
+  logFile.print(baroAlt, 2);
+  logFile.print(',');
+  logFile.print(kfH, 2);
+  logFile.print(',');
+  logFile.print(kfV, 2);
+  logFile.print(',');
+  logFile.print(accelG, 3);
+  logFile.print(',');
+  logFile.println(airDensity, 4);
+  if (millis() - lastFlushMs > 250) {
+    logFile.flush();
+    lastFlushMs = millis();
+  }
+}
+
+// =====================================================================
+//  SETUP
+// =====================================================================
+void setup() {
+  Serial.begin(115200);
+
+  brakeServo.attach(SERVO_PIN);
+  brakeServo.write(SERVO_RETRACTED_DEG);
+
+  Wire.begin();
+  Wire.setClock(400000);
+
+  if (baro.beginI2C(BMP581_I2C_ADDRESS_SECONDARY) != BMP5_OK) {
+    if (baro.beginI2C(BMP581_I2C_ADDRESS_DEFAULT) != BMP5_OK) fatalError("BMP581 not found");
+  }
+  baro.setODRFrequency(BMP5_ODR_50_HZ);
+
+  imu.begin(Wire, 1);
+  if (imu.status != ICM_20948_Stat_Ok) fatalError("ICM-20948 not found");
+  ICM_20948_fss_t fss;
+  fss.a = gpm16;
+  fss.g = dps2000;
+  imu.setFullScale((ICM_20948_Internal_Acc | ICM_20948_Internal_Gyr), fss);
+
+  pinMode(BUTTON_PIN, BUTTON_ACTIVE_LOW ? INPUT_PULLUP : INPUT);
+
+  openLogFile();
+  delay(500);
+  calibrateOnPad();
+  Serial.println("READY (drag test sketch)");
+}
+
+// =====================================================================
+//  MAIN LOOP (100 Hz)
+// =====================================================================
+void loop() {
+  while ((int32_t)(micros() - nextLoopUs) < 0) {}
+  nextLoopUs += LOOP_US;
+  if ((int32_t)(micros() - nextLoopUs) > 50000) nextLoopUs = micros() + LOOP_US;
+  const float dt = LOOP_US / 1000000.0f;
+
+  // ---- Sensors + Kalman filter ----
+  readAccelG();
+  float accelUp = (accelG - padG) * G;
+  kalmanPredict(accelUp, dt);
+
+  loopCount++;
+  if (loopCount % BARO_EVERY_N_LOOPS == 0) {
+    if (readBaro()) kalmanUpdate(baroAlt);
+  }
+
+  // Brakes stay closed unless the COAST code below opens them
+  servoAngle = SERVO_RETRACTED_DEG;
+
+  // ---- Flight state machine ----
+  switch (state) {
+
+    case PAD:
+      if (digitalRead(BUTTON_PIN) == (BUTTON_ACTIVE_LOW ? LOW : HIGH)) {
+        calibrateOnPad();
+        launchCounter = 0;
+        break;
+      }
+      if (accelG > LAUNCH_G) launchCounter++;
+      else launchCounter = 0;
+      if (launchCounter >= LAUNCH_COUNT) {
+        state = BOOST;
+        Serial.println("LAUNCH");
+      }
+      break;
+
+    case BOOST:
+      if (accelG < BURNOUT_G) burnoutCounter++;
+      else burnoutCounter = 0;
+      if (burnoutCounter >= BURNOUT_COUNT) {
+        state = COAST;
+        burnoutTimeMs = millis();
+        Serial.println("BURNOUT");
+      }
+      break;
+
+    case COAST:
+      {
+        unsigned long sinceBurnout = millis() - burnoutTimeMs;
+
+        if (!sequenceDone && sinceBurnout >= BURNOUT_WAIT_MS) {
+          if (kfV < MIN_FIT_SPEED) {
+            // Too slow for useful drag data: stop the test and keep brakes closed
+            sequenceDone = true;
+            Serial.println("Sequence stopped: rocket too slow");
+          } else {
+            if (phaseIndex < 0) {
+              phaseIndex = 0;
+              phaseStartMs = millis();
+            }
+            // Move to the next phase when this one has run its time
+            if (millis() - phaseStartMs >= PHASES[phaseIndex].durationMs) {
+              phaseIndex++;
+              phaseStartMs = millis();
+              if (phaseIndex >= NUM_PHASES) sequenceDone = true;
+            }
+            if (!sequenceDone) {
+              servoAngle = PHASES[phaseIndex].angleDeg;
+              // Only collect data once the servo has finished moving
+              if (millis() - phaseStartMs >= SETTLE_MS) accumulate(phaseIndex);
+            }
+          }
+        }
+
+        // Apogee: velocity goes negative
+        if (kfV < 0.0f) apogeeCounter++;
+        else apogeeCounter = 0;
+        if (apogeeCounter >= APOGEE_COUNT) {
+          state = DESCENT;
+          sequenceDone = true;
+          servoAngle = SERVO_RETRACTED_DEG;
+          Serial.println("APOGEE");
+        }
+        break;
+      }
+
+    case DESCENT:
+      if (!resultsReported) {
+        reportResults();
+        resultsReported = true;
+      }
+      if (fabs(kfV) < 1.0f && kfH < 15.0f) {
+        if (landedTimerMs == 0) landedTimerMs = millis();
+        if (millis() - landedTimerMs > 5000) {
+          state = LANDED;
+          if (logFile) {
+            logFile.flush();
+            logFile.close();
+          }
+          Serial.println("LANDED");
+        }
+      } else {
+        landedTimerMs = 0;
+      }
+      break;
+
+    case LANDED:
+      break;
+  }
+
+  // ---- Servo + log ----
+  brakeServo.write(servoAngle);
+  if (state != LANDED) logData();
+}
